@@ -3,7 +3,9 @@ package process
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,14 +23,36 @@ const (
 	StatusError    Status = "error"
 )
 
+// run represents a single launch of the managed process. Each start creates a
+// new run with its own stop channel and completion signal, so a stopped run
+// can never be confused with a later one.
+type run struct {
+	cmd      *exec.Cmd
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func newRun(cmd *exec.Cmd) *run {
+	return &run{
+		cmd:  cmd,
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+}
+
+// requestStop asks the supervisor of this run to stop. Safe to call twice.
+func (r *run) requestStop() {
+	r.stopOnce.Do(func() { close(r.stop) })
+}
+
 // ManagedProcess wraps an os/exec.Cmd with restart logic and log capture.
 type ManagedProcess struct {
 	mu      sync.Mutex
 	cfg     config.ServiceConfig
-	cmd     *exec.Cmd
+	run     *run
 	status  Status
 	writer  *logger.ServiceWriter
-	stopCh  chan struct{}
 	retries int
 	started time.Time
 }
@@ -43,7 +67,6 @@ func New(cfg config.ServiceConfig, logDir string) (*ManagedProcess, error) {
 		cfg:    cfg,
 		status: StatusStopped,
 		writer: w,
-		stopCh: make(chan struct{}),
 	}, nil
 }
 
@@ -74,32 +97,41 @@ func (mp *ManagedProcess) startLocked() error {
 		mp.status = StatusError
 		return fmt.Errorf("start %s: %w", mp.cfg.Name, err)
 	}
-	mp.cmd = cmd
+	r := newRun(cmd)
+	mp.run = r
 	mp.status = StatusRunning
 	mp.started = time.Now()
 	mp.retries = 0
-	go mp.supervise()
+	go mp.supervise(r)
 	return nil
 }
 
 // Stop terminates the process.
 func (mp *ManagedProcess) Stop() error {
-	mp.mu.Lock()
-	defer mp.mu.Unlock()
-	if mp.status != StatusRunning && mp.status != StatusStarting {
-		return nil
-	}
-	close(mp.stopCh)
-	mp.stopCh = make(chan struct{})
-	if mp.cmd != nil && mp.cmd.Process != nil {
-		if err := mp.cmd.Process.Kill(); err != nil {
-			mp.status = StatusError
-			return err
+	// A crashed process may be waiting to be restarted: keep stopping until no
+	// run is left, so an always/on-failure policy cannot resurrect it.
+	for {
+		mp.mu.Lock()
+		r := mp.run
+		mp.mu.Unlock()
+		if r == nil {
+			return nil
 		}
-		_ = mp.cmd.Wait()
+		r.requestStop()
+		if r.cmd != nil && r.cmd.Process != nil {
+			_ = r.cmd.Process.Kill()
+		}
+		<-r.done
+
+		mp.mu.Lock()
+		if mp.run == r {
+			mp.run = nil
+			mp.status = StatusStopped
+			mp.mu.Unlock()
+			return nil
+		}
+		mp.mu.Unlock()
 	}
-	mp.status = StatusStopped
-	return nil
 }
 
 // Restart stops then starts the process.
@@ -110,6 +142,20 @@ func (mp *ManagedProcess) Restart() error {
 	return mp.Start()
 }
 
+// UpdateConfig replaces the service configuration. It reports whether the
+// launch parameters changed, in which case a running process must be restarted
+// for the new configuration to take effect.
+func (mp *ManagedProcess) UpdateConfig(cfg config.ServiceConfig) bool {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	changed := cfg.Executable != mp.cfg.Executable ||
+		!slices.Equal(cfg.Arguments, mp.cfg.Arguments) ||
+		cfg.WorkingDirectory != mp.cfg.WorkingDirectory ||
+		!maps.Equal(cfg.Environment, mp.cfg.Environment)
+	mp.cfg = cfg
+	return changed
+}
+
 // Status returns current status.
 func (mp *ManagedProcess) Status() Status {
 	mp.mu.Lock()
@@ -118,7 +164,11 @@ func (mp *ManagedProcess) Status() Status {
 }
 
 // Config returns the service config.
-func (mp *ManagedProcess) Config() config.ServiceConfig { return mp.cfg }
+func (mp *ManagedProcess) Config() config.ServiceConfig {
+	mp.mu.Lock()
+	defer mp.mu.Unlock()
+	return mp.cfg
+}
 
 // StartTime returns when the process was last started.
 func (mp *ManagedProcess) StartTime() time.Time {
@@ -131,62 +181,84 @@ func (mp *ManagedProcess) StartTime() time.Time {
 func (mp *ManagedProcess) Pid() int {
 	mp.mu.Lock()
 	defer mp.mu.Unlock()
-	if mp.cmd != nil && mp.cmd.Process != nil {
-		return mp.cmd.Process.Pid
+	if mp.run != nil && mp.run.cmd != nil && mp.run.cmd.Process != nil {
+		return mp.run.cmd.Process.Pid
 	}
 	return 0
 }
 
-// supervise watches the process and restarts it according to the restart policy.
-func (mp *ManagedProcess) supervise() {
-	err := mp.cmd.Wait()
+// supervise waits for one run of the process and restarts it according to the
+// restart policy. Each new run is watched by its own supervise goroutine; this
+// one returns as soon as it hands over to a fresh run.
+func (mp *ManagedProcess) supervise(r *run) {
+	defer close(r.done)
+
+	err := r.cmd.Wait()
+
 	mp.mu.Lock()
+	if mp.run != r {
+		// The run was stopped (or replaced) while we were waiting.
+		mp.mu.Unlock()
+		return
+	}
 	mp.status = StatusStopped
 	policy := mp.cfg.Restart
 	mp.mu.Unlock()
 
-	if policy.Policy == "no" {
-		return
-	}
-
-	if err == nil && policy.Policy != "always" {
+	if !shouldRestart(err, policy) {
 		return
 	}
 
 	for {
 		select {
-		case <-mp.stopCh:
+		case <-r.stop:
 			return
 		default:
 		}
+
 		mp.mu.Lock()
 		mp.retries++
 		retries := mp.retries
-		maxRetries := policy.MaxRetries
 		delay := time.Duration(policy.DelaySec) * time.Second
 		mp.mu.Unlock()
 
-		if maxRetries > 0 && retries > maxRetries {
+		if policy.MaxRetries > 0 && retries > policy.MaxRetries {
 			mp.mu.Lock()
-			mp.status = StatusError
+			if mp.run == r {
+				mp.status = StatusError
+			}
 			mp.mu.Unlock()
 			return
 		}
-		time.Sleep(delay)
+
+		select {
+		case <-r.stop:
+			return
+		case <-time.After(delay):
+		}
+
 		mp.mu.Lock()
+		if mp.run != r {
+			mp.mu.Unlock()
+			return
+		}
 		if err := mp.startLocked(); err != nil {
 			mp.mu.Unlock()
 			continue
 		}
 		mp.mu.Unlock()
-		err = mp.cmd.Wait()
-		mp.mu.Lock()
-		mp.status = StatusStopped
-		mp.mu.Unlock()
-		if policy.Policy != "always" {
-			return
-		}
+		return
 	}
+}
+
+func shouldRestart(err error, policy config.RestartPolicy) bool {
+	if policy.Policy == "no" {
+		return false
+	}
+	if err == nil && policy.Policy != "always" {
+		return false
+	}
+	return true
 }
 
 // Close cleans up resources.

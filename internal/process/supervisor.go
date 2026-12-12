@@ -9,9 +9,9 @@ import (
 
 // Supervisor manages a collection of ManagedProcesses.
 type Supervisor struct {
-	mu       sync.RWMutex
+	mu        sync.RWMutex
 	processes map[string]*ManagedProcess
-	logDir   string
+	logDir    string
 }
 
 // NewSupervisor creates a new Supervisor.
@@ -122,29 +122,45 @@ func (s *Supervisor) StopAllGraceful(timeout time.Duration) {
 	s.StopAll()
 }
 
-// Reload replaces the process set with a new config slice.
+// Reload reconciles the managed processes with a new config slice: services
+// that disappeared are stopped and removed, new services are added and
+// started, and existing services get the new configuration applied. A running
+// service whose launch parameters changed is restarted so the new
+// configuration takes effect immediately.
 func (s *Supervisor) Reload(cfgs []config.ServiceConfig) {
-	s.mu.Lock()
-	// Stop existing processes that are no longer in the new config
-	newNames := make(map[string]bool)
+	wanted := make(map[string]config.ServiceConfig, len(cfgs))
 	for _, cfg := range cfgs {
-		newNames[cfg.Name] = true
+		wanted[cfg.Name] = cfg
 	}
+
+	// Stop existing processes that are no longer in the new config.
+	s.mu.Lock()
+	var removed []*ManagedProcess
 	for name, mp := range s.processes {
-		if !newNames[name] {
-			_ = mp.Close()
+		if _, ok := wanted[name]; !ok {
+			removed = append(removed, mp)
 			delete(s.processes, name)
 		}
 	}
 	s.mu.Unlock()
+	for _, mp := range removed {
+		_ = mp.Close()
+	}
 
-	// Add or update services
+	// Add new services and update existing ones.
 	for _, cfg := range cfgs {
-		if existing, ok := s.Get(cfg.Name); ok {
-			// Update config if changed
-			_ = existing
-		} else {
-			_ = s.Add(cfg)
+		if mp, ok := s.Get(cfg.Name); ok {
+			if mp.UpdateConfig(cfg) {
+				switch mp.Status() {
+				case StatusRunning, StatusStarting:
+					_ = mp.Restart()
+				}
+			}
+			continue
 		}
+		if err := s.Add(cfg); err != nil {
+			continue
+		}
+		_ = s.Start(cfg.Name)
 	}
 }
