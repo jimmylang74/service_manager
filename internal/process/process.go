@@ -108,6 +108,24 @@ func (mp *ManagedProcess) startLocked() error {
 
 // Stop terminates the process.
 func (mp *ManagedProcess) Stop() error {
+	fmt.Fprintf(mp.writer, "[manager] Stop() called for %s\n", mp.cfg.Name)
+	
+	// Temporarily disable restart policy to prevent supervise() from restarting
+	// the process while we're stopping it.
+	mp.mu.Lock()
+	oldPolicy := mp.cfg.Restart.Policy
+	mp.cfg.Restart.Policy = "no"
+	fmt.Fprintf(mp.writer, "[manager] Stop(): disabled restart policy (was: %s)\n", oldPolicy)
+	mp.mu.Unlock()
+
+	defer func() {
+		// Restore the original restart policy.
+		mp.mu.Lock()
+		mp.cfg.Restart.Policy = oldPolicy
+		fmt.Fprintf(mp.writer, "[manager] Stop(): restored restart policy to %s\n", oldPolicy)
+		mp.mu.Unlock()
+	}()
+
 	// A crashed process may be waiting to be restarted: keep stopping until no
 	// run is left, so an always/on-failure policy cannot resurrect it.
 	for {
@@ -115,21 +133,33 @@ func (mp *ManagedProcess) Stop() error {
 		r := mp.run
 		mp.mu.Unlock()
 		if r == nil {
+			fmt.Fprintf(mp.writer, "[manager] Stop(): no run to stop\n")
 			return nil
 		}
+		fmt.Fprintf(mp.writer, "[manager] Stop(): requesting stop and killing process\n")
 		r.requestStop()
 		if r.cmd != nil && r.cmd.Process != nil {
-			_ = r.cmd.Process.Kill()
+			fmt.Fprintf(mp.writer, "[manager] Stop(): killing process %d\n", r.cmd.Process.Pid)
+			// On Windows, use taskkill to kill the entire process tree
+			// This is necessary for batch files and processes that spawn children
+			if err := killProcessTree(r.cmd.Process.Pid); err != nil {
+				fmt.Fprintf(mp.writer, "[manager] Stop(): taskkill failed, falling back to Kill(): %v\n", err)
+				_ = r.cmd.Process.Kill()
+			}
 		}
+		fmt.Fprintf(mp.writer, "[manager] Stop(): waiting for run to complete\n")
 		<-r.done
+		fmt.Fprintf(mp.writer, "[manager] Stop(): run completed\n")
 
 		mp.mu.Lock()
 		if mp.run == r {
 			mp.run = nil
 			mp.status = StatusStopped
+			fmt.Fprintf(mp.writer, "[manager] Stop(): service stopped successfully\n")
 			mp.mu.Unlock()
 			return nil
 		}
+		fmt.Fprintf(mp.writer, "[manager] Stop(): run was replaced, looping\n")
 		mp.mu.Unlock()
 	}
 }

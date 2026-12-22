@@ -184,3 +184,16 @@ func killSuspended(cmd *exec.Cmd, h windows.Handle) {
 	_ = windows.CloseHandle(h)
 	_ = cmd.Wait()
 }
+
+// killProcessTree kills a process and all its children using taskkill.
+// This is necessary for batch files and other processes that spawn children.
+func killProcessTree(pid int) error {
+	// Use taskkill /F /T to kill the process tree
+	// /F = force terminate
+	// /T = kill child processes as well
+	cmd := exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", pid))
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	return cmd.Run()
+}
