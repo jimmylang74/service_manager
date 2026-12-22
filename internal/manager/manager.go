@@ -54,6 +54,10 @@ func (m *Manager) Start() error {
 			m.logger.Error("add service %s: %v", svc.Name, err)
 			continue
 		}
+		if !svc.IsEnabled() {
+			m.logger.Info("service disabled, skipping start: %s", svc.Name)
+			continue
+		}
 		m.logger.Info("starting service: %s", svc.Name)
 		if err := m.supervisor.Start(svc.Name); err != nil {
 			m.logger.Error("start service %s: %v", svc.Name, err)

@@ -126,7 +126,8 @@ func (s *Supervisor) StopAllGraceful(timeout time.Duration) {
 // that disappeared are stopped and removed, new services are added and
 // started, and existing services get the new configuration applied. A running
 // service whose launch parameters changed is restarted so the new
-// configuration takes effect immediately.
+// configuration takes effect immediately. Disabled services are stopped and
+// not auto-started.
 func (s *Supervisor) Reload(cfgs []config.ServiceConfig) {
 	wanted := make(map[string]config.ServiceConfig, len(cfgs))
 	for _, cfg := range cfgs {
@@ -150,7 +151,12 @@ func (s *Supervisor) Reload(cfgs []config.ServiceConfig) {
 	// Add new services and update existing ones.
 	for _, cfg := range cfgs {
 		if mp, ok := s.Get(cfg.Name); ok {
-			if mp.UpdateConfig(cfg) {
+			changed := mp.UpdateConfig(cfg)
+			if !cfg.IsEnabled() {
+				_ = mp.Stop()
+				continue
+			}
+			if changed {
 				switch mp.Status() {
 				case StatusRunning, StatusStarting:
 					_ = mp.Restart()
@@ -161,6 +167,8 @@ func (s *Supervisor) Reload(cfgs []config.ServiceConfig) {
 		if err := s.Add(cfg); err != nil {
 			continue
 		}
-		_ = s.Start(cfg.Name)
+		if cfg.IsEnabled() {
+			_ = s.Start(cfg.Name)
+		}
 	}
 }

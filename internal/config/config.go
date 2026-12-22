@@ -17,6 +17,11 @@ type ServiceConfig struct {
 	WorkingDirectory string            `yaml:"working_directory" json:"working_directory"`
 	Environment      map[string]string `yaml:"environment" json:"environment"`
 	Restart          RestartPolicy     `yaml:"restart" json:"restart"`
+	Enabled          *bool             `yaml:"enabled" json:"enabled"`
+}
+
+func (s ServiceConfig) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
 }
 
 type RestartPolicy struct {
@@ -132,8 +137,15 @@ func marshalYAMLValue(v interface{}, ind int) string {
 	case int:
 		return strconv.Itoa(val)
 	case string:
-		if strings.ContainsAny(val, ":#{}[],>|*!%@`\"'\\") || val == "" {
-			return "\"" + strings.ReplaceAll(val, "\"", "\\\"") + "\""
+		if val == "" {
+			return "\"\""
+		}
+		// Use single-quoted strings for Windows paths to avoid escaping backslashes
+		// In YAML single-quoted strings, backslashes are literal (no escaping needed)
+		if strings.ContainsAny(val, ":#{}[],>|*!%@`\"'\t") {
+			// Escape single quotes by doubling them
+			escaped := strings.ReplaceAll(val, "'", "''")
+			return "'" + escaped + "'"
 		}
 		return val
 	case []string:
@@ -180,6 +192,9 @@ func marshalYAMLValue(v interface{}, ind int) string {
 			for k, v2 := range val.Environment {
 				sb.WriteString(strings.Repeat(" ", ind) + "      " + k + ": " + marshalYAMLValue(v2, ind+6) + "\n")
 			}
+		}
+		if val.Enabled != nil {
+			sb.WriteString(strings.Repeat(" ", ind) + "    enabled: " + strconv.FormatBool(*val.Enabled) + "\n")
 		}
 		sb.WriteString(strings.Repeat(" ", ind) + "    restart:" + marshalYAMLValue(val.Restart, ind+4))
 		return strings.TrimRight(sb.String(), "\n")
@@ -270,6 +285,9 @@ func parseYAML(data []byte) (*ManagerConfig, error) {
 				currentService.Executable = unquote(val)
 			case "working_directory":
 				currentService.WorkingDirectory = unquote(val)
+			case "enabled":
+				b := parseBool(val)
+				currentService.Enabled = &b
 			case "arguments":
 				section = "arguments"
 			case "environment":
@@ -303,16 +321,46 @@ func parseYAML(data []byte) (*ManagerConfig, error) {
 
 func unquote(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
+	if len(s) == 0 {
+		return s
 	}
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return s[1 : len(s)-1]
+	// Strip repeated wrapping quotes, e.g. "\"C:\\path\"" or "\"\"C:\\path\"\""
+	for {
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			inner := s[1 : len(s)-1]
+			// unescape common escaped quotes from broken saves
+			inner = strings.ReplaceAll(inner, "\\\"", "\"")
+			if inner == s {
+				break
+			}
+			s = strings.TrimSpace(inner)
+			continue
+		}
+		if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+			// In single-quoted YAML strings, backslashes are literal
+			// Only unescape doubled single quotes
+			inner := strings.ReplaceAll(s[1 : len(s)-1], "''", "'")
+			if inner == s {
+				break
+			}
+			s = inner
+			continue
+		}
+		break
 	}
+	// Final cleanup for stray escaped quotes
+	s = strings.ReplaceAll(s, "\\\"", "\"")
+	s = strings.Trim(s, "\"'")
+	s = strings.TrimSpace(s)
 	return s
 }
 
 func atoi(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(s))
 	return n
+}
+
+func parseBool(s string) bool {
+	s = strings.TrimSpace(strings.ToLower(unquote(s)))
+	return s == "1" || s == "true" || s == "yes" || s == "on"
 }

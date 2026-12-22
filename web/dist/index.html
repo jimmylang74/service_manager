@@ -91,7 +91,11 @@
             justify-content: space-between;
             align-items: center;
             margin-bottom: 12px;
+            gap: 12px;
         }
+        .service-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+        .service-enabled { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); cursor: pointer; user-select: none; }
+        .service-enabled input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
         .service-name {
             font-size: 16px;
             font-weight: 600;
@@ -436,6 +440,12 @@
                         <input type="number" id="serviceRestartRetries" min="1" value="10">
                     </div>
                 </div>
+                <div class="form-group">
+                    <label class="service-enabled" style="font-size: 13px;">
+                        <input type="checkbox" id="serviceEnabled" checked>
+                        Enabled
+                    </label>
+                </div>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeServiceModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary" id="formSubmitBtn">Add Service</button>
@@ -492,21 +502,30 @@
                     grid.innerHTML = '<div class="empty-state"><h3>No services configured</h3><p>Click "+ Add Service" to get started</p></div>';
                     return;
                 }
-                grid.innerHTML = data.services.map(svc => `
+                const sortedServices = [...data.services].sort((a, b) => a.name.localeCompare(b.name));
+                grid.innerHTML = sortedServices.map(svc => `
                     <div class="service-card">
                         <div class="service-header">
-                            <span class="service-name">${svc.name}</span>
+                            <div class="service-title">
+                                <span class="service-name">${svc.name}</span>
+                                <label class="service-enabled" title="Enable or disable this service">
+                                    <input type="checkbox" ${svc.enabled ? 'checked' : ''} onchange="toggleServiceEnabled('${svc.name}', this.checked)">
+                                    Enabled
+                                </label>
+                            </div>
                             <span class="status-badge status-${svc.status}">${svc.status}</span>
                         </div>
                         <div class="service-meta">
                             <div>PID: ${svc.pid || 'N/A'}</div>
                             ${svc.start_time ? `<div>Started: ${svc.start_time}</div>` : ''}
                             ${svc.uptime ? `<div>Uptime: ${svc.uptime}</div>` : ''}
+                            <div>Enabled: ${svc.enabled ? 'Yes' : 'No'}</div>
                         </div>
                         <div class="service-actions">
-                            <button type="button" class="btn btn-success" onclick="serviceAction('${svc.name}', 'start')" ${svc.status === 'running' ? 'disabled' : ''}>Start</button>
+                            <button type="button" class="btn btn-success" onclick="serviceAction('${svc.name}', 'start')" ${svc.status === 'running' || !svc.enabled ? 'disabled' : ''}>Start</button>
                             <button type="button" class="btn btn-danger" onclick="serviceAction('${svc.name}', 'stop')" ${svc.status !== 'running' ? 'disabled' : ''}>Stop</button>
-                            <button type="button" class="btn btn-secondary" onclick="serviceAction('${svc.name}', 'restart')">Restart</button>
+                            <button type="button" class="btn btn-secondary" onclick="serviceAction('${svc.name}', 'restart')" ${!svc.enabled ? 'disabled' : ''}>Restart</button>
+                            <button type="button" class="btn btn-secondary" onclick='openEditServiceModal(${JSON.stringify(svc).replace(/'/g, "&apos;")})'>Edit</button>
                             <button type="button" class="btn btn-danger" onclick="deleteService('${svc.name}')">Delete</button>
                         </div>
                     </div>
@@ -548,6 +567,7 @@
             document.getElementById('serviceRestartPolicy').value = 'on-failure';
             document.getElementById('serviceRestartDelay').value = 5;
             document.getElementById('serviceRestartRetries').value = 10;
+            document.getElementById('serviceEnabled').checked = true;
             document.getElementById('serviceModal').style.display = 'block';
         }
 
@@ -562,6 +582,7 @@
             document.getElementById('serviceWorkDir').value = svc.working_directory || '';
             const envLines = Object.entries(svc.environment || {}).map(([k, v]) => `${k}=${v}`);
             document.getElementById('serviceEnv').value = envLines.join('\n');
+            document.getElementById('serviceEnabled').checked = svc.enabled !== false;
             if (svc.restart) {
                 document.getElementById('serviceRestartPolicy').value = svc.restart.policy || 'on-failure';
                 document.getElementById('serviceRestartDelay').value = svc.restart.delay_seconds || 5;
@@ -605,7 +626,8 @@
                 arguments: args,
                 working_directory: workDir,
                 environment,
-                restart: { policy, delay_seconds: delay, max_retries: retries }
+                restart: { policy, delay_seconds: delay, max_retries: retries },
+                enabled: document.getElementById('serviceEnabled').checked
             };
 
             try {
@@ -634,11 +656,34 @@
             const cfg = yamlParse(text);
             const idx = cfg.services.findIndex(s => s.name === updatedSvc.name);
             if (idx >= 0) {
+                // preserve enabled unless explicitly provided
+                if (updatedSvc.enabled === undefined && cfg.services[idx].enabled !== undefined) {
+                    updatedSvc.enabled = cfg.services[idx].enabled;
+                }
                 cfg.services[idx] = updatedSvc;
             } else {
                 cfg.services.push(updatedSvc);
             }
             return cfg;
+        }
+
+        async function toggleServiceEnabled(name, enabled) {
+            try {
+                const text = await apiText('/api/config');
+                const cfg = yamlParse(text);
+                const idx = cfg.services.findIndex(s => s.name === name);
+                if (idx < 0) {
+                    notify(`Service "${name}" not found`, 'error');
+                    return;
+                }
+                cfg.services[idx].enabled = !!enabled;
+                await api('/api/config', { method: 'PUT', body: JSON.stringify(cfg) });
+                notify(`Service "${name}" ${enabled ? 'enabled' : 'disabled'}`, 'success');
+                loadServices();
+            } catch (e) {
+                notify(`Failed to update service: ${e.message}`, 'error');
+                loadServices();
+            }
         }
 
         async function deleteService(name) {
@@ -743,6 +788,37 @@
             setTimeout(() => el.remove(), 3000);
         }
 
+        function yamlUnquote(v) {
+            v = (v ?? '').trim();
+            for (let i = 0; i < 5; i++) {
+                if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') {
+                    let inner = v.slice(1, -1).replace(/\\"/g, '"').trim();
+                    if (inner === v) break;
+                    v = inner;
+                    continue;
+                }
+                if (v.length >= 2 && v[0] === "'" && v[v.length - 1] === "'") {
+                    let inner = v.slice(1, -1).trim();
+                    if (inner === v) break;
+                    v = inner;
+                    continue;
+                }
+                break;
+            }
+            v = v.replace(/\\"/g, '"').trim();
+            // strip any remaining stray wrapping quotes
+            for (let i = 0; i < 3; i++) {
+                if (v.length >= 2 && ((v[0] === '"' && v[v.length - 1] === '"') || (v[0] === "'" && v[v.length - 1] === "'"))) {
+                    v = v.slice(1, -1).trim();
+                } else {
+                    break;
+                }
+            }
+            // Unescape backslashes so the UI shows real Windows paths (e.g. "C:\\x" -> "C:\x")
+            v = v.replace(/\\\\/g, '\\');
+            return v;
+        }
+
         function yamlParse(text) {
             const result = { services: [] };
             let current = null;
@@ -758,7 +834,8 @@
                     inServices = false;
                     const m = line.match(/^(\w+):\s*(.*)$/);
                     if (m) {
-                        result[m[1]] = isNaN(m[2]) ? m[2] : Number(m[2]);
+                        const val = yamlUnquote(m[2]);
+                        result[m[1]] = (val !== '' && !isNaN(val)) ? Number(val) : val;
                         section = '';
                     }
                     continue;
@@ -768,21 +845,23 @@
                     const trimmed = line.trim();
                     if (trimmed.startsWith('- name:')) {
                         if (current) result.services.push(current);
-                        current = { name: trimmed.split(':').slice(1).join(':').trim(), arguments: [], environment: {} };
+                        current = { name: yamlUnquote(trimmed.split(':').slice(1).join(':').trim()), arguments: [], environment: {} };
                         section = '';
                         continue;
                     }
                     if (!current) continue;
                     if (trimmed.startsWith('- ') && section === 'arguments') {
-                        current.arguments.push(trimmed.slice(2).replace(/^["']|["']$/g, ''));
+                        current.arguments.push(yamlUnquote(trimmed.slice(2)));
                         continue;
                     }
                     const kv = trimmed.match(/^(\w+):\s*(.*)$/);
                     if (!kv) continue;
-                    const [, k, v] = kv;
+                    const [, k, rawVal] = kv;
+                    const v = yamlUnquote(rawVal);
                     if (k === 'name') current.name = v;
                     else if (k === 'executable') current.executable = v;
                     else if (k === 'working_directory') current.working_directory = v;
+                    else if (k === 'enabled') current.enabled = (v === 'true' || v === '1' || v === 'yes' || v === 'on');
                     else if (k === 'policy') current.restart = current.restart || {}, current.restart.policy = v;
                     else if (k === 'delay_seconds') current.restart = current.restart || {}, current.restart.delay_seconds = Number(v);
                     else if (k === 'max_retries') current.restart = current.restart || {}, current.restart.max_retries = Number(v);

@@ -2,14 +2,16 @@ web_port: 7070
 log_dir: ./logs
 
 services:
-  - name: echo-test
-    executable: /bin/echo
+  - name: helix-agent
+    executable: C:\Python312\python.exe
     arguments:
-      - "hello from service-manager"
-    working_directory: /tmp
+      - C:\Helix\main.py
+      - --port
+      - "8000"
+    working_directory: C:\Helix
     environment:
-      TEST_ENV: development
+      HELIX_ENV: production
     restart:
-      policy: on-failure
+      policy: always
       delay_seconds: 5
-      max_retries: 3
+      max_retries: 10
